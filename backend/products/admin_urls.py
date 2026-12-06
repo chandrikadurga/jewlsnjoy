@@ -20,5 +20,7 @@ urlpatterns = [
     path('customization/', views.AdminStoreCustomizationView.as_view(), name='admin-customization'),
     # Image health check — detects broken/legacy image references across all products
     path('system/image-health/', views.AdminImageHealthView.as_view(), name='admin-image-health'),
+    # Supabase configuration & connectivity diagnostic
+    path('system/supabase-health/', views.AdminSupabaseHealthCheckView.as_view(), name='admin-supabase-health'),
 ]
 

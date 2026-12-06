@@ -416,17 +416,38 @@ export default function AdminProducts() {
 
         const res = await adminApi.uploadProductImage(formPayload);
 
-        if (!res || !res.url) {
-          errors.push(`Upload failed for "${file.name}": No URL returned from server.`);
+        // STEP 2: Handle unexpected HTML response (HTTP 500 Server Error)
+        if (!res || typeof res !== 'object') {
+          console.error('[AdminProducts] Upload returned non-JSON response:', res);
+          errors.push(
+            `"${file.name}" upload failed: Server returned an unexpected response. ` +
+            `Please check server logs or contact support.`
+          );
           continue;
         }
 
-        // STEP 2: Verify the URL is a cloud URL (not a local path or blob)
+        // STEP 3: Check for explicit error response from backend
+        if (res.success === false || res.error) {
+          const errorMsg = res.error || 'Upload failed';
+          console.error('[AdminProducts] Upload error response:', res);
+          errors.push(`"${file.name}": ${errorMsg}`);
+          continue;
+        }
+
+        // STEP 4: Verify URL is returned
+        if (!res.url) {
+          console.error('[AdminProducts] Upload succeeded but no URL returned:', res);
+          errors.push(`"${file.name}": Upload completed but server did not return an image URL.`);
+          continue;
+        }
+
+        // STEP 5: Verify the URL is a cloud URL (not a local path or blob)
         if (
           res.url.startsWith('blob:') ||
           res.url.startsWith('data:') ||
           res.url.startsWith('/media/') ||
-          res.url.includes('localhost')
+          res.url.includes('localhost') ||
+          res.url.includes('127.0.0.1')
         ) {
           console.error(
             '[AdminProducts] Upload endpoint returned a non-cloud URL. ' +
@@ -439,20 +460,47 @@ export default function AdminProducts() {
           continue;
         }
 
-        // STEP 3: URL is valid cloud URL — add to list
+        // STEP 6: URL is valid cloud URL — add to list
         addedUrls.push(res.url);
+        console.log('[AdminProducts] Successfully uploaded:', file.name, '→', res.url);
       } catch (uploadErr) {
-        console.error('Image upload failed for', file.name, uploadErr);
-        const errMsg =
-          uploadErr?.response?.data?.error ||
-          uploadErr?.message ||
-          'Upload failed';
+        console.error('[AdminProducts] Image upload failed for', file.name, uploadErr);
+        
+        // Parse error response properly
+        let errMsg = 'Upload failed';
+        
+        if (uploadErr?.response) {
+          // HTTP error response from server
+          const responseData = uploadErr.response.data;
+          
+          // Check if response is HTML (HTTP 500 Server Error page)
+          if (typeof responseData === 'string' && responseData.includes('<!doctype html>')) {
+            console.error('[AdminProducts] Server returned HTML error page (HTTP 500)');
+            errMsg = 
+              'Server error occurred during upload. ' +
+              'Please check that Supabase is properly configured and try again. ' +
+              'Contact support if this persists.';
+          } else if (responseData?.error) {
+            errMsg = responseData.error;
+          } else if (responseData?.detail) {
+            errMsg = responseData.detail;
+          } else if (responseData?.message) {
+            errMsg = responseData.message;
+          } else if (typeof responseData === 'string') {
+            errMsg = responseData;
+          } else {
+            errMsg = `HTTP ${uploadErr.response.status} error`;
+          }
+        } else if (uploadErr?.message) {
+          errMsg = uploadErr.message;
+        }
+        
         errors.push(`"${file.name}": ${errMsg}`);
       }
     }
 
     if (addedUrls.length > 0) {
-      // STEP 4: Only update form state after confirmed cloud upload
+      // STEP 7: Only update form state after confirmed cloud upload
       setFormData((prev) => {
         const currentList = (prev.images || []).filter(
           (img) => img && img !== '/products/1/1.jpeg' && !img.startsWith('blob:')
@@ -477,9 +525,9 @@ export default function AdminProducts() {
 
     if (errors.length > 0) {
       setUploadError(
-        errors.join(' ') +
+        errors.join(' • ') +
         (addedUrls.length === 0
-          ? ' Your existing image has not been changed.'
+          ? ' Your existing images have not been changed.'
           : '')
       );
     }

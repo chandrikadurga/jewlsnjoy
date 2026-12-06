@@ -15,10 +15,12 @@ from django.contrib.auth import authenticate, get_user_model
 from django.core.signing import TimestampSigner, BadSignature, SignatureExpired
 from django.db.models import Sum, Q, Count
 from django.shortcuts import get_object_or_404
+from django.utils import timezone
 from rest_framework.views import APIView
 from rest_framework.response import Response
 from rest_framework import status
 from rest_framework.parsers import MultiPartParser, FormParser, JSONParser
+from rest_framework.renderers import JSONRenderer
 
 admin_signer = TimestampSigner(salt='jewlsnjoy-admin-auth')
 
@@ -983,98 +985,133 @@ class AdminImageUploadView(APIView):
     after receiving the URL from this endpoint.
     """
     parser_classes = [MultiPartParser, FormParser, JSONParser]
+    renderer_classes = [JSONRenderer]  # Force JSON responses, never HTML
 
     def post(self, request):
-        from .storage import (
-            validate_product_image,
-            upload_product_image_to_supabase,
-            build_versioned_storage_path,
-            get_product_image_public_url,
-            upload_base64_product_image,
-            PRODUCT_IMAGES_BUCKET,
-        )
+        try:
+            from .storage import (
+                validate_product_image,
+                upload_product_image_to_supabase,
+                build_versioned_storage_path,
+                get_product_image_public_url,
+                upload_base64_product_image,
+                PRODUCT_IMAGES_BUCKET,
+            )
+        except ImportError as e:
+            logger.critical("Failed to import storage module: %s", str(e))
+            return Response({
+                'error': 'Server configuration error. Storage module is not available. Contact administrator.',
+                'code': 'STORAGE_MODULE_ERROR'
+            }, status=status.HTTP_500_INTERNAL_SERVER_ERROR)
 
         product_id = request.data.get('product_id') or request.query_params.get('product_id') or 'tmp'
         image_type = request.data.get('image_type', 'primary')
 
-        # ── Case 1: Multipart file upload ──────────────────────────────
-        file_obj = request.FILES.get('image') or request.FILES.get('file')
-        if not file_obj and request.FILES:
-            file_obj = list(request.FILES.values())[0]
+        try:
+            # ── Case 1: Multipart file upload ──────────────────────────────
+            file_obj = request.FILES.get('image') or request.FILES.get('file')
+            if not file_obj and request.FILES:
+                file_obj = list(request.FILES.values())[0]
 
-        if file_obj:
-            try:
-                file_bytes = b''.join(file_obj.chunks())
-                original_filename = getattr(file_obj, 'name', 'product.jpg')
+            if file_obj:
+                try:
+                    file_bytes = b''.join(file_obj.chunks())
+                    original_filename = getattr(file_obj, 'name', 'product.jpg')
 
-                # Step 2: Validate
-                ext, content_type = validate_product_image(file_bytes, original_filename)
+                    # Step 2: Validate
+                    ext, content_type = validate_product_image(file_bytes, original_filename)
 
-                # Step 3: Build versioned path and upload to Supabase Storage
-                path_base = build_versioned_storage_path(product_id, image_type)
-                storage_path = upload_product_image_to_supabase(
-                    file_bytes, ext, content_type, path_base
-                )
+                    # Step 3: Build versioned path and upload to Supabase Storage
+                    path_base = build_versioned_storage_path(product_id, image_type)
+                    storage_path = upload_product_image_to_supabase(
+                        file_bytes, ext, content_type, path_base
+                    )
 
-                # Step 4: Generate canonical public URL
-                public_url = get_product_image_public_url(storage_path)
+                    # Step 4: Generate canonical public URL
+                    public_url = get_product_image_public_url(storage_path)
 
-                logger.info(
-                    "Admin uploaded product image: product_id=%s storage_path=%s",
-                    product_id, storage_path,
-                )
+                    logger.info(
+                        "Admin uploaded product image: product_id=%s storage_path=%s",
+                        product_id, storage_path,
+                    )
 
-                return Response({
-                    'url': public_url,
-                    'storage_path': storage_path,
-                    'bucket': PRODUCT_IMAGES_BUCKET,
-                    'filename': os.path.basename(storage_path),
-                }, status=status.HTTP_201_CREATED)
+                    return Response({
+                        'success': True,
+                        'url': public_url,
+                        'storage_path': storage_path,
+                        'bucket': PRODUCT_IMAGES_BUCKET,
+                        'filename': os.path.basename(storage_path),
+                    }, status=status.HTTP_201_CREATED)
 
-            except ValueError as e:
-                return Response({'error': str(e)}, status=status.HTTP_400_BAD_REQUEST)
-            except RuntimeError as e:
-                logger.error("Product image upload failed for product_id=%s: %s", product_id, str(e))
-                return Response(
-                    {'error': str(e)},
-                    status=status.HTTP_503_SERVICE_UNAVAILABLE,
-                )
-            except Exception as e:
-                logger.exception("Unexpected error during product image upload: %s", str(e))
-                return Response(
-                    {'error': 'Image upload failed. Your existing image has not been changed.'},
-                    status=status.HTTP_500_INTERNAL_SERVER_ERROR,
-                )
+                except ValueError as e:
+                    return Response({
+                        'success': False,
+                        'error': str(e),
+                        'code': 'VALIDATION_ERROR'
+                    }, status=status.HTTP_400_BAD_REQUEST)
+                except RuntimeError as e:
+                    logger.error("Product image upload failed for product_id=%s: %s", product_id, str(e))
+                    return Response({
+                        'success': False,
+                        'error': str(e),
+                        'code': 'UPLOAD_ERROR'
+                    }, status=status.HTTP_503_SERVICE_UNAVAILABLE)
+                except Exception as e:
+                    logger.exception("Unexpected error during product image upload: %s", str(e))
+                    return Response({
+                        'success': False,
+                        'error': 'Image upload failed. Your existing image has not been changed.',
+                        'code': 'INTERNAL_ERROR',
+                        'detail': str(e) if settings.DEBUG else None
+                    }, status=status.HTTP_500_INTERNAL_SERVER_ERROR)
 
-        # ── Case 2: base64 data URI in JSON body ───────────────────────
-        base64_data = request.data.get('image_data') or request.data.get('image')
-        if base64_data and isinstance(base64_data, str) and 'base64,' in base64_data:
-            try:
-                storage_path = upload_base64_product_image(
-                    base64_data, product_id=product_id, image_type=image_type
-                )
-                public_url = get_product_image_public_url(storage_path)
+            # ── Case 2: base64 data URI in JSON body ───────────────────────
+            base64_data = request.data.get('image_data') or request.data.get('image')
+            if base64_data and isinstance(base64_data, str) and 'base64,' in base64_data:
+                try:
+                    storage_path = upload_base64_product_image(
+                        base64_data, product_id=product_id, image_type=image_type
+                    )
+                    public_url = get_product_image_public_url(storage_path)
 
-                return Response({
-                    'url': public_url,
-                    'storage_path': storage_path,
-                    'bucket': PRODUCT_IMAGES_BUCKET,
-                    'filename': os.path.basename(storage_path),
-                }, status=status.HTTP_201_CREATED)
+                    return Response({
+                        'success': True,
+                        'url': public_url,
+                        'storage_path': storage_path,
+                        'bucket': PRODUCT_IMAGES_BUCKET,
+                        'filename': os.path.basename(storage_path),
+                    }, status=status.HTTP_201_CREATED)
 
-            except (ValueError, RuntimeError) as e:
-                return Response({'error': str(e)}, status=status.HTTP_400_BAD_REQUEST)
-            except Exception as e:
-                logger.exception("Unexpected error during base64 image upload: %s", str(e))
-                return Response(
-                    {'error': 'Image upload failed. Your existing image has not been changed.'},
-                    status=status.HTTP_500_INTERNAL_SERVER_ERROR,
-                )
+                except (ValueError, RuntimeError) as e:
+                    return Response({
+                        'success': False,
+                        'error': str(e),
+                        'code': 'BASE64_UPLOAD_ERROR'
+                    }, status=status.HTTP_400_BAD_REQUEST)
+                except Exception as e:
+                    logger.exception("Unexpected error during base64 image upload: %s", str(e))
+                    return Response({
+                        'success': False,
+                        'error': 'Image upload failed. Your existing image has not been changed.',
+                        'code': 'INTERNAL_ERROR',
+                        'detail': str(e) if settings.DEBUG else None
+                    }, status=status.HTTP_500_INTERNAL_SERVER_ERROR)
 
-        return Response(
-            {'error': 'No image file or data provided. Send a multipart file or base64 data URI.'},
-            status=status.HTTP_400_BAD_REQUEST,
-        )
+            return Response({
+                'success': False,
+                'error': 'No image file or data provided. Send a multipart file or base64 data URI.',
+                'code': 'NO_IMAGE_PROVIDED'
+            }, status=status.HTTP_400_BAD_REQUEST)
+        
+        except Exception as e:
+            # Catch-all for ANY unhandled exception to ensure JSON response
+            logger.exception("Critical unhandled error in image upload endpoint: %s", str(e))
+            return Response({
+                'success': False,
+                'error': 'An unexpected server error occurred. Please try again or contact support.',
+                'code': 'CRITICAL_ERROR',
+                'detail': str(e) if settings.DEBUG else None
+            }, status=status.HTTP_500_INTERNAL_SERVER_ERROR)
 
 
 class AdminVideoUploadView(APIView):
@@ -1086,6 +1123,7 @@ class AdminVideoUploadView(APIView):
     public CDN URL that works across all devices, browsers, and operating systems.
     """
     parser_classes = [MultiPartParser, FormParser]
+    renderer_classes = [JSONRenderer]  # Force JSON responses
 
     def post(self, request):
         from .storage import _get_supabase_url, _get_service_role_headers, PRODUCT_IMAGES_BUCKET
@@ -1178,10 +1216,18 @@ class AdminImageHealthView(APIView):
 
     Only accessible by authenticated admin.
     """
+    renderer_classes = [JSONRenderer]  # Force JSON responses
+    
     def get(self, request):
-        from .storage import (
-            is_legacy_local_path, is_supabase_storage_path, check_storage_object_accessible
-        )
+        try:
+            from .storage import (
+                is_legacy_local_path, is_supabase_storage_path, check_storage_object_accessible
+            )
+        except ImportError as e:
+            return Response({
+                'error': 'Storage module import failed',
+                'detail': str(e)
+            }, status=status.HTTP_500_INTERNAL_SERVER_ERROR)
 
         products = Product.objects.prefetch_related('images').all()
         total = products.count()
@@ -1821,3 +1867,256 @@ class AdminReviewStatsView(APIView):
             } for p in top_products],
             'recent_reviews': ReviewSerializer(recent_reviews, many=True, context={'request': request}).data
         })
+
+
+class AdminSupabaseHealthCheckView(APIView):
+    """
+    GET /api/admin/system/supabase-health/
+
+    Comprehensive Supabase configuration and connectivity diagnostic.
+    
+    Checks:
+    - Environment variables are set
+    - Supabase URL is reachable
+    - Service role key is valid
+    - product-images bucket exists
+    - Upload functionality works
+    - Public URL generation works
+    
+    Returns detailed diagnostic information to help troubleshoot HTTP 500 errors.
+    """
+    renderer_classes = [JSONRenderer]  # Force JSON responses
+    
+    def get(self, request):
+        from django.conf import settings
+        import requests
+        
+        diagnostics = {
+            'timestamp': timezone.now().isoformat(),
+            'checks': [],
+            'overall_status': 'unknown',
+            'configuration': {},
+            'recommendations': [],
+        }
+        
+        # Check 1: Environment Variables
+        supabase_url = getattr(settings, 'SUPABASE_URL', '').rstrip('/')
+        supabase_secret = getattr(settings, 'SUPABASE_SECRET_KEY', '') or getattr(settings, 'SUPABASE_SERVICE_ROLE_KEY', '')
+        
+        if not supabase_url:
+            diagnostics['checks'].append({
+                'name': 'SUPABASE_URL',
+                'status': 'FAIL',
+                'message': 'SUPABASE_URL environment variable is not set',
+            })
+            diagnostics['recommendations'].append('Set SUPABASE_URL in environment variables or backend/.env file')
+        else:
+            diagnostics['checks'].append({
+                'name': 'SUPABASE_URL',
+                'status': 'PASS',
+                'message': f'Configured: {supabase_url}',
+            })
+            diagnostics['configuration']['supabase_url'] = supabase_url
+        
+        if not supabase_secret:
+            diagnostics['checks'].append({
+                'name': 'SUPABASE_SECRET_KEY',
+                'status': 'FAIL',
+                'message': 'SUPABASE_SECRET_KEY (service role key) is not set',
+            })
+            diagnostics['recommendations'].append('Set SUPABASE_SECRET_KEY in environment variables')
+        else:
+            diagnostics['checks'].append({
+                'name': 'SUPABASE_SECRET_KEY',
+                'status': 'PASS',
+                'message': f'Configured ({len(supabase_secret)} characters)',
+            })
+            diagnostics['configuration']['secret_key_length'] = len(supabase_secret)
+        
+        if not supabase_url or not supabase_secret:
+            diagnostics['overall_status'] = 'CONFIGURATION_ERROR'
+            return Response(diagnostics)
+        
+        # Check 2: Network Connectivity
+        try:
+            health_url = f"{supabase_url}/rest/v1/"
+            health_response = requests.get(health_url, timeout=5)
+            if health_response.status_code in (200, 401, 404):  # Any response means network is OK
+                diagnostics['checks'].append({
+                    'name': 'Network Connectivity',
+                    'status': 'PASS',
+                    'message': f'Successfully reached Supabase at {supabase_url}',
+                })
+            else:
+                diagnostics['checks'].append({
+                    'name': 'Network Connectivity',
+                    'status': 'WARN',
+                    'message': f'Unexpected status {health_response.status_code} from Supabase',
+                })
+        except requests.exceptions.Timeout:
+            diagnostics['checks'].append({
+                'name': 'Network Connectivity',
+                'status': 'FAIL',
+                'message': 'Request to Supabase timed out',
+            })
+            diagnostics['recommendations'].append('Check network connectivity and firewall rules')
+        except requests.exceptions.ConnectionError as e:
+            diagnostics['checks'].append({
+                'name': 'Network Connectivity',
+                'status': 'FAIL',
+                'message': f'Cannot connect to Supabase: {str(e)}',
+            })
+            diagnostics['recommendations'].append('Verify SUPABASE_URL is correct and server has internet access')
+        except Exception as e:
+            diagnostics['checks'].append({
+                'name': 'Network Connectivity',
+                'status': 'FAIL',
+                'message': f'Network check error: {str(e)}',
+            })
+        
+        # Check 3: Storage Bucket Existence
+        try:
+            headers = {
+                'Authorization': f'Bearer {supabase_secret}',
+                'apiKey': supabase_secret,
+            }
+            bucket_url = f"{supabase_url}/storage/v1/bucket/product-images"
+            bucket_response = requests.get(bucket_url, headers=headers, timeout=10)
+            
+            if bucket_response.status_code == 200:
+                bucket_data = bucket_response.json()
+                diagnostics['checks'].append({
+                    'name': 'product-images Bucket',
+                    'status': 'PASS',
+                    'message': f"Bucket exists (public: {bucket_data.get('public', False)})",
+                })
+                diagnostics['configuration']['bucket_exists'] = True
+                diagnostics['configuration']['bucket_public'] = bucket_data.get('public', False)
+            elif bucket_response.status_code == 404:
+                diagnostics['checks'].append({
+                    'name': 'product-images Bucket',
+                    'status': 'FAIL',
+                    'message': 'Bucket does not exist',
+                })
+                diagnostics['recommendations'].append('Create the product-images bucket in Supabase Storage dashboard')
+            elif bucket_response.status_code == 401:
+                diagnostics['checks'].append({
+                    'name': 'product-images Bucket',
+                    'status': 'FAIL',
+                    'message': 'Service role key is invalid or unauthorized',
+                })
+                diagnostics['recommendations'].append('Verify SUPABASE_SECRET_KEY is the correct service role key from Supabase dashboard')
+            else:
+                diagnostics['checks'].append({
+                    'name': 'product-images Bucket',
+                    'status': 'WARN',
+                    'message': f'Unexpected response: HTTP {bucket_response.status_code}',
+                })
+        except Exception as e:
+            diagnostics['checks'].append({
+                'name': 'product-images Bucket',
+                'status': 'ERROR',
+                'message': f'Bucket check failed: {str(e)}',
+            })
+        
+        # Check 4: Storage Module Import
+        try:
+            from .storage import (
+                upload_product_image_to_supabase,
+                validate_product_image,
+                get_product_image_public_url,
+            )
+            diagnostics['checks'].append({
+                'name': 'Storage Module',
+                'status': 'PASS',
+                'message': 'Successfully imported storage functions',
+            })
+        except ImportError as e:
+            diagnostics['checks'].append({
+                'name': 'Storage Module',
+                'status': 'FAIL',
+                'message': f'Failed to import storage module: {str(e)}',
+            })
+            diagnostics['recommendations'].append('Check that products/storage.py exists and has no syntax errors')
+        except Exception as e:
+            diagnostics['checks'].append({
+                'name': 'Storage Module',
+                'status': 'ERROR',
+                'message': f'Storage module error: {str(e)}',
+            })
+        
+        # Check 5: Test Upload (minimal 1x1 PNG)
+        try:
+            import base64
+            test_png = base64.b64decode(
+                'iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAYAAAAfFcSJAAAADUlEQVR42mP8/5+hHgAHggJ/PchI7wAAAABJRU5ErkJggg=='
+            )
+            test_path = 'products/system-test/health-check.png'
+            upload_url = f"{supabase_url}/storage/v1/object/product-images/{test_path}"
+            
+            upload_response = requests.post(
+                upload_url,
+                headers={
+                    'Authorization': f'Bearer {supabase_secret}',
+                    'apiKey': supabase_secret,
+                    'Content-Type': 'image/png',
+                    'x-upsert': 'true',
+                },
+                data=test_png,
+                timeout=20
+            )
+            
+            if upload_response.status_code in (200, 201):
+                public_url = f"{supabase_url}/storage/v1/object/public/product-images/{test_path}"
+                diagnostics['checks'].append({
+                    'name': 'Test Upload',
+                    'status': 'PASS',
+                    'message': f'Successfully uploaded test image',
+                })
+                diagnostics['configuration']['test_image_url'] = public_url
+                
+                # Verify the uploaded image is publicly accessible
+                verify_response = requests.head(public_url, timeout=10)
+                if verify_response.status_code == 200:
+                    diagnostics['checks'].append({
+                        'name': 'Public URL Access',
+                        'status': 'PASS',
+                        'message': 'Test image is publicly accessible',
+                    })
+                else:
+                    diagnostics['checks'].append({
+                        'name': 'Public URL Access',
+                        'status': 'WARN',
+                        'message': f'Test image uploaded but not accessible (HTTP {verify_response.status_code})',
+                    })
+                    diagnostics['recommendations'].append('Check bucket public access settings in Supabase Storage')
+            else:
+                diagnostics['checks'].append({
+                    'name': 'Test Upload',
+                    'status': 'FAIL',
+                    'message': f'Upload failed: HTTP {upload_response.status_code}',
+                })
+                try:
+                    error_detail = upload_response.json()
+                    diagnostics['configuration']['upload_error'] = error_detail
+                except:
+                    diagnostics['configuration']['upload_error'] = upload_response.text
+        except Exception as e:
+            diagnostics['checks'].append({
+                'name': 'Test Upload',
+                'status': 'ERROR',
+                'message': f'Upload test failed: {str(e)}',
+            })
+        
+        # Determine overall status
+        failed_checks = [c for c in diagnostics['checks'] if c['status'] == 'FAIL']
+        error_checks = [c for c in diagnostics['checks'] if c['status'] == 'ERROR']
+        
+        if failed_checks or error_checks:
+            diagnostics['overall_status'] = 'UNHEALTHY'
+        elif any(c['status'] == 'WARN' for c in diagnostics['checks']):
+            diagnostics['overall_status'] = 'DEGRADED'
+        else:
+            diagnostics['overall_status'] = 'HEALTHY'
+        
+        return Response(diagnostics)
